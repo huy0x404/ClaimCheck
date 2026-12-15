@@ -15,6 +15,12 @@ import {
   isContractConfigured,
   submitClaim,
 } from "@/lib/genlayer";
+import {
+  Eip1193Provider,
+  WalletInfo,
+  connectWallet,
+  discoverWallets,
+} from "@/lib/wallets";
 
 const short = (a: string) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : "");
 
@@ -38,6 +44,9 @@ export default function Home() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"ALL" | Verdict>("ALL");
+  const [wallets, setWallets] = useState<WalletInfo[]>([]);
+  const [walletPickerOpen, setWalletPickerOpen] = useState(false);
+  const [selectedProvider, setSelectedProvider] = useState<Eip1193Provider | null>(null);
 
   const configured = isContractConfigured();
 
@@ -66,30 +75,43 @@ export default function Home() {
   }, [load]);
 
   useEffect(() => {
-    const eth = (window as unknown as {
-      ethereum?: {
-        request: (args: { method: string }) => Promise<string[]>;
-        on?: (event: string, cb: (accounts: string[]) => void) => void;
-        removeListener?: (event: string, cb: (accounts: string[]) => void) => void;
-      };
-    }).ethereum;
-    if (!eth) return;
+    let cancelled = false;
+    discoverWallets().then((list) => {
+      if (cancelled) return;
+      setWallets(list);
+      // Restore a previous session only when there is exactly one wallet.
+      // With several wallets installed, defaulting to window.ethereum (usually
+      // MetaMask) would hide the picker and make OKX impossible to choose.
+      if (list.length === 1) {
+        const provider = list[0].provider;
+        setSelectedProvider(provider);
+        provider
+          .request({ method: "eth_accounts" })
+          .then((accounts) => {
+            const acc = accounts as string[];
+            if (acc?.[0]) setAddress(acc[0]);
+          })
+          .catch(() => {});
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-    eth
-      .request({ method: "eth_accounts" })
-      .then((accounts) => {
-        if (accounts?.[0]) setAddress(accounts[0]);
-      })
-      .catch(() => {});
+  useEffect(() => {
+    if (!selectedProvider) return;
+    const eth = selectedProvider;
 
-    const onAccountsChanged = (accounts: string[]) => {
-      setAddress(accounts?.[0] || "");
+    const onAccountsChanged = (...args: unknown[]) => {
+      const list = args[0] as string[] | undefined;
+      setAddress(list?.[0] || "");
     };
     eth.on?.("accountsChanged", onAccountsChanged);
     return () => {
       eth.removeListener?.("accountsChanged", onAccountsChanged);
     };
-  }, []);
+  }, [selectedProvider]);
 
   const stats = useMemo(
     () => ({
@@ -106,25 +128,45 @@ export default function Home() {
     [entries, filter]
   );
 
-  const connect = async () => {
-    const eth = (window as unknown as {
-      ethereum?: {
-        request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-      };
-    }).ethereum;
-    if (!eth) {
-      setStatus("Please install MetaMask or an EVM-compatible wallet.");
-      return;
-    }
+  const connectWith = async (provider: Eip1193Provider) => {
+    setWalletPickerOpen(false);
     try {
-      const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[];
-      if (accounts?.[0]) setAddress(accounts[0]);
-      await ensureActiveNetwork(eth);
+      const acc = await connectWallet(provider);
+      setAddress(acc);
+      setSelectedProvider(provider);
+      await ensureActiveNetwork(provider);
       setStatus("");
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       setStatus("Wallet connection failed: " + msg);
     }
+  };
+
+  const connect = async () => {
+    let list = wallets;
+    if (list.length === 0) {
+      list = await discoverWallets();
+      setWallets(list);
+    }
+    if (list.length === 0) {
+      setStatus("Please install OKX Wallet or an EVM-compatible wallet.");
+      return;
+    }
+    if (list.length === 1) {
+      await connectWith(list[0].provider);
+      return;
+    }
+    setWalletPickerOpen(true);
+  };
+
+  const toggleWalletPicker = async () => {
+    if (walletPickerOpen) {
+      setWalletPickerOpen(false);
+      return;
+    }
+    // Refresh the list so a newly installed OKX Wallet shows up immediately.
+    setWallets(await discoverWallets());
+    setWalletPickerOpen(true);
   };
 
   const submit = async () => {
@@ -134,10 +176,15 @@ export default function Home() {
     setTxInfo(null);
     setStatus("Waiting for wallet signature…");
     try {
-      const hash = await submitClaim(address, claim.trim(), (h) => {
-        setTxHash(h);
-        setStatus(`Tx sent ${short(h)} · validators reaching consensus…`);
-      });
+      const hash = await submitClaim(
+        address,
+        claim.trim(),
+        (h) => {
+          setTxHash(h);
+          setStatus(`Tx sent ${short(h)} · validators reaching consensus…`);
+        },
+        selectedProvider ?? undefined
+      );
       setTxHash(hash);
       setStatus("✅ Consensus reached and stored on-chain.");
       setClaim("");
@@ -206,13 +253,48 @@ export default function Home() {
           <button className="ghost" onClick={load} disabled={loading || !configured}>
             Refresh
           </button>
-          {address ? (
-            <span className="pill">{short(address)}</span>
-          ) : (
-            <button className="primary" onClick={connect}>
-              Connect wallet
-            </button>
-          )}
+          <div className="wallet-connect">
+            {address ? (
+              <button
+                className="pill pill-button"
+                onClick={toggleWalletPicker}
+                title="Change wallet"
+                aria-label="Change wallet"
+              >
+                {short(address)} <span className="pill-caret">▾</span>
+              </button>
+            ) : (
+              <button className="primary" onClick={connect}>
+                Connect wallet
+              </button>
+            )}
+            {walletPickerOpen && (
+              <div className="wallet-picker">
+                <div className="wallet-picker-title">Choose a wallet</div>
+                {wallets.map((w) => (
+                  <button
+                    key={w.id}
+                    className="wallet-option"
+                    onClick={() => connectWith(w.provider)}
+                  >
+                    {w.icon ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={w.icon} alt="" width={18} height={18} />
+                    ) : (
+                      <span className="wallet-option-dot" />
+                    )}
+                    <span>{w.name}</span>
+                  </button>
+                ))}
+                <button
+                  className="ghost wallet-picker-cancel"
+                  onClick={() => setWalletPickerOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 

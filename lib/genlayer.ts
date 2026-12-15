@@ -16,8 +16,9 @@ const CHAINS = {
 
 type SupportedNetwork = keyof typeof CHAINS;
 
-const baseChain =
-  NETWORK_KEY in CHAINS ? CHAINS[NETWORK_KEY as SupportedNetwork] : studionet;
+const ACTIVE_NETWORK_KEY: SupportedNetwork =
+  NETWORK_KEY in CHAINS ? (NETWORK_KEY as SupportedNetwork) : "studionet";
+const baseChain = CHAINS[ACTIVE_NETWORK_KEY];
 
 export const ACTIVE_CHAIN = CUSTOM_RPC_URL
   ? {
@@ -31,8 +32,22 @@ export const ACTIVE_CHAIN = CUSTOM_RPC_URL
 
 export const CHAIN_NAME = ACTIVE_CHAIN.name;
 export const CHAIN_ID = ACTIVE_CHAIN.id;
+
+// genlayer-js still ships the retired "genlayer-explorer.vercel.app" URL for
+// studionet, which returns 503 and never shows studio transactions. Point each
+// network at the explorer that actually indexes it.
+const EXPLORER_OVERRIDES: Partial<Record<SupportedNetwork, string>> = {
+  studionet: "https://explorer-studio.genlayer.com",
+  studioDevnet: "https://explorer-studio.genlayer.com",
+  testnetBradbury: "https://scan.testnet-chain.genlayer.com",
+};
+const EXPLORER_OVERRIDE = (process.env.NEXT_PUBLIC_GENLAYER_EXPLORER_URL || "").trim();
+
 export const EXPLORER_URL = (
-  ACTIVE_CHAIN.blockExplorers?.default?.url || "https://genlayer-explorer.vercel.app"
+  EXPLORER_OVERRIDE ||
+  EXPLORER_OVERRIDES[ACTIVE_NETWORK_KEY] ||
+  ACTIVE_CHAIN.blockExplorers?.default?.url ||
+  "https://explorer-studio.genlayer.com"
 ).replace(/\/$/, "");
 
 export function getTxExplorerUrl(hash: string): string {
@@ -305,13 +320,15 @@ export async function fetchTransactionInfo(hash: string): Promise<TxInfo> {
 export async function submitClaim(
   address: string,
   claim: string,
-  onHash: (hash: string) => void
+  onHash: (hash: string) => void,
+  provider?: Eip1193Provider
 ): Promise<string> {
   if (!isContractConfigured()) {
     throw new Error("Contract address is not configured. Set NEXT_PUBLIC_CONTRACT_ADDRESS in .env.");
   }
 
-  const ethereum = (window as unknown as { ethereum?: Eip1193Provider }).ethereum;
+  const ethereum =
+    provider ?? (window as unknown as { ethereum?: Eip1193Provider }).ethereum;
   if (!ethereum) {
     throw new Error("Please install MetaMask or an EVM-compatible wallet.");
   }
