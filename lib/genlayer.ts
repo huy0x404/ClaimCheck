@@ -8,9 +8,9 @@ const NETWORK_KEY = (process.env.NEXT_PUBLIC_GENLAYER_NETWORK || "studionet").tr
 const CUSTOM_RPC_URL = (process.env.NEXT_PUBLIC_GENLAYER_RPC_URL || "").trim();
 
 const CHAINS = {
+  testnetBradbury,
   studionet,
   studioDevnet,
-  testnetBradbury,
   localnet,
 } as const;
 
@@ -64,6 +64,13 @@ export type TxInfo = {
   status: string;
   executionResult: string;
   validators: number | null;
+  sender?: string;
+};
+
+export type ClaimsLoadResult = {
+  entries: Entry[];
+  recentTxs: TxInfo[];
+  readNotice: string;
 };
 
 type Eip1193Provider = {
@@ -75,7 +82,6 @@ type Eip1193Provider = {
 type StudioTxSummary = {
   hash?: string;
   from_address?: string;
-  status?: string;
   txExecutionResultName?: string;
   data?: {
     calldata?: string;
@@ -125,10 +131,56 @@ async function fetchStudioClaimTxHashes(): Promise<
           }
         }
       } catch {
-        // Ignore unparseable calldata entries (e.g. deploy tx)
+        // Ignore unparseable calldata entries
       }
     }
     return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchNetworkRecentTxs(): Promise<TxInfo[]> {
+  if (ACTIVE_CHAIN.isStudio || !isContractConfigured()) return [];
+  const consensusAddr = ACTIVE_CHAIN.consensusMainContract?.address;
+  if (!consensusAddr) return [];
+
+  try {
+    const rpcClient = readClient as unknown as {
+      request: (args: { method: string; params: unknown[] }) => Promise<unknown>;
+    };
+    const blockHex = (await rpcClient.request({
+      method: "eth_blockNumber",
+      params: [],
+    })) as string;
+    const latest = BigInt(blockHex);
+    const fromBlock = `0x${(latest > 25000n ? latest - 25000n : 0n).toString(16)}`;
+    const paddedRecipient = `0x000000000000000000000000${CONTRACT.slice(2).toLowerCase()}`;
+
+    const logs = (await rpcClient.request({
+      method: "eth_getLogs",
+      params: [
+        {
+          address: consensusAddr,
+          fromBlock,
+          toBlock: "latest",
+          topics: [null, null, paddedRecipient],
+        },
+      ],
+    })) as Array<{ topics?: string[] }>;
+
+    if (!Array.isArray(logs) || logs.length === 0) return [];
+
+    const txIds = logs
+      .map((l) => l.topics?.[1])
+      .filter((id): id is string => Boolean(id))
+      .slice(-15)
+      .reverse();
+
+    const infos = await Promise.all(
+      txIds.map((txId) => fetchTransactionInfo(txId).catch(() => null))
+    );
+    return infos.filter((x): x is TxInfo => x !== null);
   } catch {
     return [];
   }
@@ -168,35 +220,62 @@ export async function ensureActiveNetwork(ethereum: Eip1193Provider): Promise<vo
 }
 
 export async function fetchClaims(): Promise<Entry[]> {
+  const { entries } = await fetchClaimsData();
+  return entries;
+}
+
+export async function fetchClaimsData(): Promise<ClaimsLoadResult> {
   if (!isContractConfigured()) {
-    return [];
+    return { entries: [], recentTxs: [], readNotice: "" };
   }
-  const [res, txMatches] = await Promise.all([
-    readClient.readContract({
-      address: CONTRACT,
-      functionName: "get_claims",
-      args: [],
-    }),
-    fetchStudioClaimTxHashes(),
-  ]);
 
-  const parsed = JSON.parse(String(res || "[]"));
-  if (!Array.isArray(parsed)) return [];
+  try {
+    const [res, txMatches] = await Promise.all([
+      readClient.readContract({
+        address: CONTRACT,
+        functionName: "get_claims",
+        args: [],
+      }),
+      fetchStudioClaimTxHashes(),
+    ]);
 
-  const remaining = [...txMatches];
-  return parsed.map((entry: Entry) => {
-    if (entry.tx) return entry;
-    const byLower = String(entry.by || "").toLowerCase();
-    const claimKey = String(entry.claim || "").trim().slice(0, 280);
-    const idx = remaining.findIndex(
-      (t) => t.claim === claimKey && (!t.by || t.by === byLower)
-    );
-    if (idx !== -1) {
-      const [matched] = remaining.splice(idx, 1);
-      return { ...entry, tx: matched.hash };
+    const parsed = JSON.parse(String(res || "[]"));
+    if (!Array.isArray(parsed)) {
+      return { entries: [], recentTxs: [], readNotice: "" };
     }
-    return entry;
-  });
+
+    const remaining = [...txMatches];
+    const entries = parsed.map((entry: Entry) => {
+      if (entry.tx) return entry;
+      const byLower = String(entry.by || "").toLowerCase();
+      const claimKey = String(entry.claim || "").trim().slice(0, 280);
+      const idx = remaining.findIndex(
+        (t) => t.claim === claimKey && (!t.by || t.by === byLower)
+      );
+      if (idx !== -1) {
+        const [matched] = remaining.splice(idx, 1);
+        return { ...entry, tx: matched.hash };
+      }
+      return entry;
+    });
+
+    return { entries, recentTxs: [], readNotice: "" };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isGenCallMissing = msg.toLowerCase().includes("gen_call");
+    const recentTxs = await fetchNetworkRecentTxs();
+
+    if (isGenCallMissing) {
+      return {
+        entries: [],
+        recentTxs,
+        readNotice:
+          "Default Bradbury rollup RPC does not expose gen_call for reading contract state (genlayer-js#238). Set NEXT_PUBLIC_GENLAYER_RPC_URL to a GenLayer Node RPC supporting gen_call to load the full AI verdict feed; write transactions and on-chain tx inspection work normally.",
+      };
+    }
+
+    throw err;
+  }
 }
 
 export async function fetchTransactionInfo(hash: string): Promise<TxInfo> {
@@ -206,12 +285,20 @@ export async function fetchTransactionInfo(hash: string): Promise<TxInfo> {
   if (!tx) {
     throw new Error("Transaction not found on RPC.");
   }
+  const rawValidators = tx.num_of_initial_validators ?? tx.numOfInitialValidators;
+  const validators =
+    typeof rawValidators === "number"
+      ? rawValidators
+      : typeof rawValidators === "string" && rawValidators !== ""
+      ? Number(rawValidators)
+      : null;
+
   return {
-    hash: String(tx.hash ?? hash),
+    hash: String(tx.hash ?? tx.txId ?? hash),
     status: String(tx.statusName ?? tx.status ?? "UNKNOWN"),
     executionResult: String(tx.txExecutionResultName ?? tx.txExecutionResult ?? "PENDING"),
-    validators:
-      typeof tx.num_of_initial_validators === "number" ? tx.num_of_initial_validators : null,
+    validators: validators !== null && Number.isFinite(validators) ? validators : null,
+    sender: tx.sender ? String(tx.sender) : tx.from_address ? String(tx.from_address) : undefined,
   };
 }
 
@@ -262,7 +349,10 @@ export async function submitClaim(
         feeValue: estimate.feeValue,
       };
     } catch {
-      const fallback = await readClient.estimateTransactionFees();
+      const fallback = await readClient.estimateTransactionFees({
+        leaderTimeunitsAllocation: 100n,
+        validatorTimeunitsAllocation: 200n,
+      });
       fees = {
         distribution: fallback.distribution,
         feeValue: fallback.feeValue,

@@ -8,7 +8,7 @@ import {
   TxInfo,
   Verdict,
   ensureActiveNetwork,
-  fetchClaims,
+  fetchClaimsData,
   fetchTransactionInfo,
   getAddressExplorerUrl,
   getTxExplorerUrl,
@@ -26,6 +26,8 @@ const SAMPLE_CLAIMS = [
 
 export default function Home() {
   const [entries, setEntries] = useState<Entry[]>([]);
+  const [recentTxs, setRecentTxs] = useState<TxInfo[]>([]);
+  const [readNotice, setReadNotice] = useState("");
   const [address, setAddress] = useState("");
   const [claim, setClaim] = useState("");
   const [status, setStatus] = useState("");
@@ -45,7 +47,10 @@ export default function Home() {
       return;
     }
     try {
-      setEntries(await fetchClaims());
+      const data = await fetchClaimsData();
+      setEntries(data.entries);
+      setRecentTxs(data.recentTxs);
+      setReadNotice(data.readNotice);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       setStatus("Read failed: " + msg);
@@ -224,9 +229,15 @@ export default function Home() {
       {!configured && (
         <section className="card notice">
           <strong>Contract address not configured.</strong> Deploy{" "}
-          <code>contracts/claim_check.py</code> to GenLayer Bradbury Testnet, then set{" "}
-          <code>NEXT_PUBLIC_CONTRACT_ADDRESS</code> in <code>.env.local</code> (or Vercel
+          <code>contracts/claim_check.py</code> to {CHAIN_NAME}, then set{" "}
+          <code>NEXT_PUBLIC_CONTRACT_ADDRESS</code> in <code>.env</code> (or Vercel
           Environment Variables).
+        </section>
+      )}
+
+      {readNotice && (
+        <section className="card notice">
+          <strong>Bradbury RPC note:</strong> {readNotice}
         </section>
       )}
 
@@ -347,8 +358,44 @@ export default function Home() {
       </div>
 
       {loading && <p className="muted">Loading claims from {CHAIN_NAME}…</p>}
-      {!loading && configured && filteredEntries.length === 0 && (
+      {!loading && configured && filteredEntries.length === 0 && recentTxs.length === 0 && (
         <p className="muted">No claims found for this filter yet — submit one above.</p>
+      )}
+
+      {recentTxs.length > 0 && filteredEntries.length === 0 && (
+        <div className="feed">
+          {recentTxs.map((tx) => (
+            <article className="card" key={tx.hash}>
+              <div className="entry-top">
+                <span className="badge TRUE">{tx.status}</span>
+                <div className="entry-meta">
+                  {tx.sender && <small className="muted">by {short(tx.sender)}</small>}
+                  <a
+                    className="tx-link"
+                    href={getTxExplorerUrl(tx.hash)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    tx {short(tx.hash)} ↗
+                  </a>
+                </div>
+              </div>
+              <div className="tx-meta">
+                <span>
+                  Result: <strong>{tx.executionResult}</strong>
+                </span>
+                {tx.validators !== null && (
+                  <span>
+                    Validators: <strong>{tx.validators}</strong>
+                  </span>
+                )}
+                <span>
+                  Hash: <code>{tx.hash}</code>
+                </span>
+              </div>
+            </article>
+          ))}
+        </div>
       )}
 
       <div className="feed">
